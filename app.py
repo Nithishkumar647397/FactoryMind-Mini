@@ -6,6 +6,7 @@ All sensor readings, camera notes, and safety procedures are SIMULATED.
 
 from __future__ import annotations
 
+import html
 import json
 from typing import Any, Callable
 
@@ -258,7 +259,8 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "headline": "SIMULATED GAS ALARM — Boiler Room 2 (GAS-207)",
         "summary": (
             "Combustible gas readings are rising steadily past the 25 ppm limit. "
-            "Trying to close will trigger a closure check against new rising readings."
+            "Advance the clock past 5 min to escalate without acknowledgment, or "
+            "try to close to trigger the disputed-closure rule check."
         ),
         "camera_note": (
             "SIMULATED CAMERA: Faint haze near flange valve V-12 in Boiler Room 2; "
@@ -276,7 +278,7 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             {"min": 6, "value": 63.0},
             {"min": 7, "value": 71.0},
         ],
-        "has_clock_escalation": False,
+        "has_clock_escalation": True,
     },
     "no_ack": {
         "key": "no_ack",
@@ -311,6 +313,58 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "has_clock_escalation": True,
     },
 }
+
+# Theme-safe CSS: uses translucent rgba fills and inherits Streamlit --text-color
+# so banners and badges stay legible in both Light and Dark mode.
+THEME_SAFE_CSS = """
+<style>
+.fm-badge {
+    display: inline-block;
+    padding: 0.16rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    margin-right: 0.35rem;
+    margin-bottom: 0.25rem;
+    border: 1px solid rgba(128, 128, 128, 0.35);
+    background: rgba(128, 128, 128, 0.14);
+}
+.fm-badge-danger {
+    background: rgba(220, 38, 38, 0.16);
+    border-color: rgba(220, 38, 38, 0.55);
+}
+.fm-badge-warn {
+    background: rgba(217, 119, 6, 0.16);
+    border-color: rgba(217, 119, 6, 0.55);
+}
+.fm-badge-ok {
+    background: rgba(22, 163, 74, 0.16);
+    border-color: rgba(22, 163, 74, 0.55);
+}
+.fm-badge-info {
+    background: rgba(37, 99, 235, 0.15);
+    border-color: rgba(37, 99, 235, 0.5);
+}
+.fm-alarm-banner {
+    padding: 0.9rem 1.1rem;
+    border-radius: 0.6rem;
+    border: 1px solid rgba(220, 38, 38, 0.5);
+    border-left: 6px solid rgba(220, 38, 38, 0.9);
+    background: rgba(220, 38, 38, 0.1);
+    margin: 0.5rem 0 1rem 0;
+}
+.fm-alarm-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    margin-bottom: 0.25rem;
+}
+.fm-meta {
+    font-size: 0.88rem;
+    opacity: 0.9;
+}
+</style>
+"""
 
 
 def get_groq_api_key() -> str | None:
@@ -428,7 +482,11 @@ def execute_tool(
 ) -> tuple[dict[str, Any], bool]:
     """Execute one of the 4 allowed tools against simulated session state."""
     if tool_name == "read_sensor_history":
-        window = int(args.get("window_minutes", 10))
+        raw_window = args.get("window_minutes")
+        try:
+            window = int(raw_window) if raw_window is not None else 10
+        except (TypeError, ValueError):
+            window = 10
         readings = (
             scenario["initial_readings"] + scenario["recheck_readings"]
             if state.get("recheck_active")
@@ -909,14 +967,289 @@ def advance_clock_past_deadline(
     return None
 
 
-def _main() -> None:
-    st.set_page_config(page_title="FactoryMind", page_icon="🚨", layout="wide")
-    st.title("FactoryMind")
-    st.caption("Closed doesn't mean safe. — All data on this screen is simulated.")
-    st.info(
-        f"Step 3 ready: {len(SCENARIOS)} scenarios and deterministic closure check loaded."
+def _status_badge_class(status: str) -> str:
+    if status in ("Closure disputed", "Escalated"):
+        return "fm-badge-danger"
+    if status == "Open":
+        return "fm-badge-warn"
+    if status == "Closed":
+        return "fm-badge-ok"
+    return "fm-badge-info"
+
+
+def _tool_badge_class(entry: dict[str, Any]) -> str:
+    if entry.get("is_error") or entry["tool"] in ("api_error", "step_limit"):
+        return "fm-badge-danger"
+    if entry["tool"] == "escalate_incident":
+        return "fm-badge-warn"
+    if entry["tool"] == "closure_rule_check":
+        return "fm-badge-ok"
+    return "fm-badge-info"
+
+
+def render_app() -> None:
+    """Render the single-screen FactoryMind Streamlit UI."""
+    st.set_page_config(
+        page_title="FactoryMind — Industrial Alarm Agent",
+        page_icon="🚨",
+        layout="wide",
     )
+    st.markdown(THEME_SAFE_CSS, unsafe_allow_html=True)
+
+    # Header
+    st.title("FactoryMind")
+    st.markdown(
+        '**Closed doesn\'t mean safe.** &nbsp; '
+        '<span class="fm-badge fm-badge-info">ALL DATA SIMULATED</span>'
+        f'<span class="fm-badge">Model: {html.escape(GROQ_MODEL)}</span>'
+        f'<span class="fm-badge">Max {MAX_AGENT_STEPS} agent steps</span>',
+        unsafe_allow_html=True,
+    )
+
+    if "fm_state" not in st.session_state:
+        st.session_state["fm_state"] = new_scenario_state("false_alarm")
+
+    state: dict[str, Any] = st.session_state["fm_state"]
+    scenario_keys = list(SCENARIOS.keys())
+    current_idx = scenario_keys.index(state["scenario_key"])
+
+    # Control bar: scenario picker + actions
+    pick_col, run_col, clock_col, reset_col = st.columns([3.2, 1.3, 1.9, 1.0])
+    with pick_col:
+        selected_key = st.selectbox(
+            "Scenario (simulated)",
+            options=scenario_keys,
+            index=current_idx,
+            format_func=lambda k: SCENARIOS[k]["label"],
+            label_visibility="collapsed",
+        )
+    if selected_key != state["scenario_key"]:
+        st.session_state["fm_state"] = new_scenario_state(selected_key)
+        st.rerun()
+
+    scenario = SCENARIOS[state["scenario_key"]]
+    active_readings = (
+        scenario["initial_readings"] + scenario["recheck_readings"]
+        if state["recheck_active"]
+        else scenario["initial_readings"]
+    )
+    latest_val = active_readings[-1]["value"]
+
+    with run_col:
+        run_clicked = st.button("Run Agent", type="primary", use_container_width=True)
+    with clock_col:
+        advance_clicked = st.button(
+            "Advance clock (+6 min)",
+            disabled=not scenario["has_clock_escalation"],
+            help=(
+                "Advances the simulated clock past the 5-minute acknowledgment "
+                "deadline in the Genuine hazard and No acknowledgment scenarios."
+            ),
+            use_container_width=True,
+        )
+    with reset_col:
+        reset_clicked = st.button("Reset", use_container_width=True)
+
+    if reset_clicked:
+        st.session_state["fm_state"] = new_scenario_state(scenario["key"])
+        st.rerun()
+
+    if run_clicked:
+        with st.spinner("Running FactoryMind agent..."):
+            run_agent(
+                state,
+                scenario,
+                trigger="alarm_triggered",
+                context_note=(
+                    f"New simulated alarm {scenario['alarm_id']} triggered in "
+                    f"{scenario['zone']}. {scenario['summary']} Inspect sensor "
+                    "history, look up the safety procedure, create an incident, "
+                    "and escalate only if required."
+                ),
+            )
+        st.rerun()
+
+    if advance_clicked:
+        with st.spinner("Advancing simulated clock past 5-minute deadline..."):
+            advance_clock_past_deadline(state, scenario, minutes=6)
+        st.rerun()
+
+    # Alarm banner (always active — never silenced or auto-closed)
+    deadline_note = (
+        f" · Ack deadline: T+0{ACK_DEADLINE_MINUTES}:00"
+        if scenario["has_clock_escalation"]
+        else ""
+    )
+    recheck_tag = " · New readings loaded" if state["recheck_active"] else ""
+    st.markdown(
+        f"""
+        <div class="fm-alarm-banner">
+          <div class="fm-alarm-title">
+            🚨 {html.escape(scenario['headline'])}
+          </div>
+          <div style="margin: 0.25rem 0 0.35rem 0;">
+            <span class="fm-badge fm-badge-danger">ALARM ACTIVE — NEVER AUTO-SILENCED</span>
+            <span class="fm-badge">ID: {html.escape(scenario['alarm_id'])}</span>
+            <span class="fm-badge">Latest: {latest_val:g} {html.escape(scenario['unit'])} (limit {scenario['safe_threshold']:g})</span>
+            <span class="fm-badge">Clock: {format_sim_time(state['sim_minutes'])}{html.escape(deadline_note)}{html.escape(recheck_tag)}</span>
+          </div>
+          <div class="fm-meta">{html.escape(scenario['summary'])}</div>
+          <div class="fm-meta"><strong>{html.escape(scenario['camera_note'])}</strong></div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if state["api_error"]:
+        st.error(f"Manual action required: {state['api_error']}")
+
+    if state["closure_verdict"]:
+        verdict = state["closure_verdict"]
+        if verdict["safe"]:
+            st.success(f"Closure rule check — SAFE: {verdict['reason']}")
+        else:
+            st.warning(
+                f"Closure disputed — fixed rule flagged UNSAFE: {verdict['reason']}"
+            )
+
+    if not get_groq_api_key():
+        st.caption(
+            "Note: `GROQ_API_KEY` is not set in `st.secrets`. Clicking "
+            "**Run Agent** or disputing a closure demonstrates the fail-safe "
+            "path (incident stays open for manual handling)."
+        )
+
+    # Main one-screen layout: Incidents + simulated trend | Agent timeline
+    left_col, right_col = st.columns([1.15, 1.0], gap="large")
+
+    with left_col:
+        st.subheader("Incidents")
+        if not state["incidents"]:
+            with st.container(border=True):
+                st.write(
+                    "No incident created yet for this simulated alarm. "
+                    "Click **Run Agent** to inspect the sensor history and SOP."
+                )
+        else:
+            for inc in state["incidents"]:
+                with st.container(border=True):
+                    badges = [
+                        f'<span class="fm-badge {_status_badge_class(inc["status"])}">'
+                        f'{html.escape(inc["status"])}</span>',
+                        f'<span class="fm-badge">Severity: {html.escape(inc["severity"])}</span>',
+                    ]
+                    if inc["acknowledged"]:
+                        badges.append(
+                            '<span class="fm-badge fm-badge-ok">Acknowledged</span>'
+                        )
+                    else:
+                        badges.append(
+                            '<span class="fm-badge fm-badge-warn">Unacknowledged</span>'
+                        )
+                    if inc["escalated"] and inc["status"] != "Escalated":
+                        badges.append(
+                            '<span class="fm-badge fm-badge-danger">Escalated</span>'
+                        )
+                    st.markdown(
+                        f"**{html.escape(inc['id'])}** · {html.escape(inc['zone'])}  \n"
+                        + "".join(badges),
+                        unsafe_allow_html=True,
+                    )
+                    if inc["status"] == "Closure disputed":
+                        st.error("CLOSURE DISPUTED — Readings are still unsafe.")
+                    if inc["status"] == "Escalated":
+                        st.warning("ESCALATED — Unacknowledged past deadline or high risk.")
+                    st.markdown(
+                        f"**Owner:** {html.escape(str(inc['owner']))}  \n"
+                        f"**Action:** {html.escape(str(inc['action']))}  \n"
+                        f"**Evidence:** {html.escape(str(inc['evidence']))}  \n"
+                        f"<small>Created {html.escape(str(inc['created_at']))} · "
+                        f"Updated {html.escape(str(inc['updated_at']))} · "
+                        "Alarm remains active</small>",
+                        unsafe_allow_html=True,
+                    )
+                    if inc["escalated"]:
+                        st.warning(
+                            f"Escalated to **{inc['escalation_target']}**: "
+                            f"{inc['escalation_reason']}"
+                        )
+                    if inc["closure_note"]:
+                        st.caption(inc["closure_note"])
+
+                    btn_ack, btn_close = st.columns(2)
+                    with btn_ack:
+                        if st.button(
+                            "Acknowledge",
+                            key=f"ack_{scenario['key']}_{inc['id']}",
+                            disabled=inc["acknowledged"] or inc["status"] == "Closed",
+                            use_container_width=True,
+                        ):
+                            acknowledge_incident(state, inc["id"])
+                            st.rerun()
+                    with btn_close:
+                        if st.button(
+                            "Close",
+                            key=f"close_{scenario['key']}_{inc['id']}",
+                            disabled=inc["status"] == "Closed",
+                            use_container_width=True,
+                        ):
+                            with st.spinner("Checking new readings against safety rule..."):
+                                attempt_close_incident(state, scenario, inc["id"])
+                            st.rerun()
+
+        st.subheader(f"Simulated Sensor Trend ({scenario['sensor_id']})")
+        chart_rows = [
+            {
+                "Minute": format_sim_time(int(r["min"])),
+                f"{scenario['sensor_id']} ({scenario['unit']})": r["value"],
+                f"Safe limit ({scenario['unit']})": scenario["safe_threshold"],
+            }
+            for r in active_readings
+        ]
+        st.line_chart(
+            chart_rows,
+            x="Minute",
+            y=[
+                f"{scenario['sensor_id']} ({scenario['unit']})",
+                f"Safe limit ({scenario['unit']})",
+            ],
+            height=220,
+        )
+        st.caption(
+            "All values are simulated. Clicking **Close** loads new readings "
+            "and runs a fixed Python threshold/trend rule."
+        )
+
+    with right_col:
+        st.subheader("Agent Timeline")
+        if state["agent_summary"]:
+            st.info(state["agent_summary"])
+
+        if not state["timeline"]:
+            with st.container(border=True):
+                st.write(
+                    "Timeline is empty. Run the agent to see each tool call, "
+                    "its reason, and its result."
+                )
+        else:
+            for idx, entry in enumerate(state["timeline"], start=1):
+                badge_cls = _tool_badge_class(entry)
+                step_label = (
+                    f"Step {entry['step']}/{MAX_AGENT_STEPS}"
+                    if entry["step"] > 0
+                    else "System / Operator"
+                )
+                with st.container(border=True):
+                    st.markdown(
+                        f'<span class="fm-badge {badge_cls}">'
+                        f'{html.escape(entry["tool"])}</span>'
+                        f'<span class="fm-badge">{html.escape(step_label)}</span>'
+                        f'<span class="fm-badge">{html.escape(entry["time_label"])}</span>',
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(f"**Reason:** {html.escape(str(entry['reason']))}")
+                    st.markdown(f"**Result:** {html.escape(str(entry['result']))}")
 
 
 if __name__ == "__main__":
-    _main()
+    render_app()
